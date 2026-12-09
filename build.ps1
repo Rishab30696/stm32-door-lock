@@ -72,13 +72,13 @@ $ldflags = @(
     "-T$proj\STM32F030R8Tx_FLASH.ld",
     "-Wl,--gc-sections",
     "-specs=nano.specs", "-specs=nosys.specs",
-    "-Wl,-Map=$outDir\blink.map"
+    "-Wl,-Map=$outDir\door_lock.map"
 )
 
-& $gcc @ldflags @objs -o "$outDir\blink.elf"
+& $gcc @ldflags @objs -o "$outDir\door_lock.elf"
 if ($LASTEXITCODE -ne 0) { throw "Link failed" }
 
-& $objcopy -O binary "$outDir\blink.elf" "$outDir\blink.bin"
+& $objcopy -O binary "$outDir\door_lock.elf" "$outDir\door_lock.bin"
 if ($LASTEXITCODE -ne 0) { throw "Objcopy failed" }
 
-& $size "$outDir\blink.elf"
+& $size "$outDir\door_lock.elf"

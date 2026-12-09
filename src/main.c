@@ -1,243 +1,301 @@
-/* USER CODE BEGIN Header */
-/**
-  ******************************************************************************
-  * @file           : main.c
-  * @brief          : Main program body for Door Lock System
-  ******************************************************************************
-  *
-  * This code controls an SG90 Servo motor connected to PA8 (TIM1_CH1) using 
-  * the onboard Blue User Button (PC13) to toggle the door lock state.
-  *
-  ******************************************************************************
-  */
-/* USER CODE END Header */
-/* Includes ------------------------------------------------------------------*/
-#include "stm32f0xx_hal.h"
+#include <stdbool.h>
+#include "main.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
 
-/* Private variables ---------------------------------------------------------*/
-TIM_HandleTypeDef htim1;
+/*----------------------------------------------------------------------------
+ * Door Lock Hardware & FreeRTOS Configuration
+ *---------------------------------------------------------------------------*/
+#define SERVO_LOCKED_PULSE          (100U)  /* 1 ms pulse (~0 deg)   */
+#define SERVO_UNLOCKED_PULSE        (200U)  /* 2 ms pulse (~180 deg) */
 
-/* Private function prototypes -----------------------------------------------*/
+#define BUTTON_TASK_STACK_SIZE      (128U)
+#define DOORLOCK_TASK_STACK_SIZE    (128U)
+#define BUTTON_TASK_PRIORITY        (2U)
+#define DOORLOCK_TASK_PRIORITY      (1U)
+#define DOORLOCK_QUEUE_LEN          (4U)
+
+typedef enum
+{
+    DOOR_CMD_TOGGLE = 0U,
+    DOOR_CMD_LOCK,
+    DOOR_CMD_UNLOCK
+} DoorLock_CmdType;
+
+/*----------------------------------------------------------------------------
+ * Peripheral & Static FreeRTOS Objects (No Heap Used)
+ *---------------------------------------------------------------------------*/
+static TIM_HandleTypeDef htim1;
+
+static StaticTask_t  ButtonTask_Tcb;
+static StackType_t   ButtonTask_Stack[BUTTON_TASK_STACK_SIZE];
+
+static StaticTask_t  DoorLockTask_Tcb;
+static StackType_t   DoorLockTask_Stack[DOORLOCK_TASK_STACK_SIZE];
+
+static StaticTask_t  IdleTask_Tcb;
+static StackType_t   IdleTask_Stack[configMINIMAL_STACK_SIZE];
+
+static StaticQueue_t DoorLock_QueueStruct;
+static uint8_t       DoorLock_QueueStorage[DOORLOCK_QUEUE_LEN * sizeof(DoorLock_CmdType)];
+static QueueHandle_t DoorLock_Queue = NULL;
+
+/*----------------------------------------------------------------------------
+ * Prototypes
+ *---------------------------------------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_TIM1_Init(void);
+static void Error_Handler(void);
+static void Button_Task(void *argument);
+static void DoorLock_Task(void *argument);
 
-/* USER CODE BEGIN 0 */
-#define SERVO_LOCKED_PULSE    100  // 1ms pulse (approx 0 degrees)
-#define SERVO_UNLOCKED_PULSE  200  // 2ms pulse (approx 180 degrees)
+void vApplicationGetIdleTaskMemory(
+    StaticTask_t **ppxIdleTaskTCBBuffer,
+    StackType_t **ppxIdleTaskStackBuffer,
+    uint32_t *pulIdleTaskStackSize)
+{
+    *ppxIdleTaskTCBBuffer   = &IdleTask_Tcb;
+    *ppxIdleTaskStackBuffer = IdleTask_Stack;
+    *pulIdleTaskStackSize   = configMINIMAL_STACK_SIZE;
+}
 
-uint8_t isLocked = 1;
-uint8_t lastButtonState = GPIO_PIN_SET; // Button is active low (pulled up externally usually, or by default on Nucleo)
-/* USER CODE END 0 */
+static void DoorLock_ApplyState(bool locked)
+{
+    if (locked)
+    {
+        __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, SERVO_LOCKED_PULSE);
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_SET);   /* LED2 ON = Locked */
+    }
+    else
+    {
+        __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, SERVO_UNLOCKED_PULSE);
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET); /* LED2 OFF = Unlocked */
+    }
+}
 
-/**
-  * @brief  The application entry point.
-  * @retval int
-  */
+/*----------------------------------------------------------------------------
+ * FreeRTOS Tasks
+ *---------------------------------------------------------------------------*/
+static void Button_Task(void *argument)
+{
+    (void)argument;
+    GPIO_PinState lastState = GPIO_PIN_SET;
+
+    for (;;)
+    {
+        GPIO_PinState curState = HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13);
+
+        /* Detect falling edge on PC13 (Blue User Button, active low) */
+        if ((curState == GPIO_PIN_RESET) && (lastState == GPIO_PIN_SET))
+        {
+            vTaskDelay(pdMS_TO_TICKS(50U)); /* Non-blocking FreeRTOS debounce */
+
+            if (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET)
+            {
+                DoorLock_CmdType cmd = DOOR_CMD_TOGGLE;
+                (void)xQueueSend(DoorLock_Queue, &cmd, 0U);
+            }
+        }
+
+        lastState = curState;
+        vTaskDelay(pdMS_TO_TICKS(10U));
+    }
+}
+
+static void DoorLock_Task(void *argument)
+{
+    (void)argument;
+    bool isLocked = true;
+    DoorLock_CmdType cmd;
+
+    /* Set initial locked position */
+    DoorLock_ApplyState(isLocked);
+
+    for (;;)
+    {
+        if (xQueueReceive(DoorLock_Queue, &cmd, portMAX_DELAY) == pdPASS)
+        {
+            if (cmd == DOOR_CMD_TOGGLE)
+            {
+                isLocked = !isLocked;
+            }
+            else if (cmd == DOOR_CMD_LOCK)
+            {
+                isLocked = true;
+            }
+            else if (cmd == DOOR_CMD_UNLOCK)
+            {
+                isLocked = false;
+            }
+
+            DoorLock_ApplyState(isLocked);
+        }
+    }
+}
+
+/*----------------------------------------------------------------------------
+ * Application Entry Point
+ *---------------------------------------------------------------------------*/
 int main(void)
 {
-  /* MCU Configuration--------------------------------------------------------*/
-  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
-  HAL_Init();
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+    MX_TIM1_Init();
 
-  /* Configure the system clock */
-  SystemClock_Config();
-
-  /* Initialize all configured peripherals */
-  MX_GPIO_Init();
-  MX_TIM1_Init();
-
-  /* USER CODE BEGIN 2 */
-  // Start PWM on Timer 1 Channel 1
-  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
-  
-  // Set initial position
-  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, SERVO_LOCKED_PULSE);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_SET); // Turn on LED to indicate Locked
-  /* USER CODE END 2 */
-
-  /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
-  while (1)
-  {
-    // Read the User Button (PC13). On Nucleo boards, the button pulls the pin LOW when pressed.
-    uint8_t currentButtonState = HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13);
-    
-    // Detect button press (falling edge)
-    if (currentButtonState == GPIO_PIN_RESET && lastButtonState == GPIO_PIN_SET)
+    if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1) != HAL_OK)
     {
-      HAL_Delay(50); // Simple debounce
-      
-      if (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET)
-      {
-        // Toggle Lock State
-        isLocked = !isLocked;
-        
-        if (isLocked)
-        {
-          // Lock the door
-          __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, SERVO_LOCKED_PULSE);
-          HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_SET); // LED ON
-        }
-        else
-        {
-          // Unlock the door
-          __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, SERVO_UNLOCKED_PULSE);
-          HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET); // LED OFF
-        }
-      }
+        Error_Handler();
     }
-    
-    lastButtonState = currentButtonState;
-    HAL_Delay(10); // Small delay to avoid 100% CPU usage loop
-    /* USER CODE END WHILE */
-  }
+
+    DoorLock_Queue = xQueueCreateStatic(
+        DOORLOCK_QUEUE_LEN,
+        sizeof(DoorLock_CmdType),
+        DoorLock_QueueStorage,
+        &DoorLock_QueueStruct);
+
+    (void)xTaskCreateStatic(
+        Button_Task,
+        "ButtonTask",
+        BUTTON_TASK_STACK_SIZE,
+        NULL,
+        BUTTON_TASK_PRIORITY,
+        ButtonTask_Stack,
+        &ButtonTask_Tcb);
+
+    (void)xTaskCreateStatic(
+        DoorLock_Task,
+        "DoorLockTask",
+        DOORLOCK_TASK_STACK_SIZE,
+        NULL,
+        DOORLOCK_TASK_PRIORITY,
+        DoorLockTask_Stack,
+        &DoorLockTask_Tcb);
+
+    vTaskStartScheduler();
+
+    for (;;);
 }
 
-/**
-  * @brief System Clock Configuration
-  * @retval None
-  */
+/*----------------------------------------------------------------------------
+ * System Clock & Peripheral Initialization (48 MHz HSI/2 PLL)
+ *---------------------------------------------------------------------------*/
 void SystemClock_Config(void)
 {
-  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
-  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
-  /** Initializes the RCC Oscillators according to the specified parameters
-  * in the RCC_OscInitTypeDef structure.
-  */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
-  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
-  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
-  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
-  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
-  RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL12; // 8MHz / 2 * 12 = 48MHz
-  RCC_OscInitStruct.PLL.PREDIV = RCC_PREDIV_DIV1;
-  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
-  {
-    Error_Handler();
-  }
+    RCC_OscInitStruct.OscillatorType      = RCC_OSCILLATORTYPE_HSI;
+    RCC_OscInitStruct.HSIState            = RCC_HSI_ON;
+    RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+    RCC_OscInitStruct.PLL.PLLState        = RCC_PLL_ON;
+    RCC_OscInitStruct.PLL.PLLSource       = RCC_PLLSOURCE_HSI;
+    RCC_OscInitStruct.PLL.PLLMUL          = RCC_PLL_MUL12;
+    RCC_OscInitStruct.PLL.PREDIV          = RCC_PREDIV_DIV1;
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+    {
+        Error_Handler();
+    }
 
-  /** Initializes the CPU, AHB and APB buses clocks
-  */
-  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
-                              |RCC_CLOCKTYPE_PCLK1;
-  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
-  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
-  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
-
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_1) != HAL_OK)
-  {
-    Error_Handler();
-  }
+    RCC_ClkInitStruct.ClockType      = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1;
+    RCC_ClkInitStruct.SYSCLKSource   = RCC_SYSCLKSOURCE_PLLCLK;
+    RCC_ClkInitStruct.AHBCLKDivider  = RCC_SYSCLK_DIV1;
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_1) != HAL_OK)
+    {
+        Error_Handler();
+    }
 }
 
-/**
-  * @brief TIM1 Initialization Function
-  * @param None
-  * @retval None
-  */
 static void MX_TIM1_Init(void)
 {
-  TIM_MasterConfigTypeDef sMasterConfig = {0};
-  TIM_OC_InitTypeDef sConfigOC = {0};
-  TIM_BreakDeadTimeConfigTypeDef sBreakDeadTimeConfig = {0};
+    TIM_MasterConfigTypeDef        sMasterConfig        = {0};
+    TIM_OC_InitTypeDef             sConfigOC            = {0};
+    TIM_BreakDeadTimeConfigTypeDef sBreakDeadTimeConfig = {0};
+    GPIO_InitTypeDef               GPIO_InitStruct      = {0};
 
-  htim1.Instance = TIM1;
-  // Timer Clock = 48MHz
-  // Prescaler = 480 - 1 = 479 => 100kHz Timer Clock
-  htim1.Init.Prescaler = 480 - 1; 
-  htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
-  // Period = 2000 - 1 = 1999 => 50Hz PWM (20ms)
-  htim1.Init.Period = 2000 - 1; 
-  htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim1.Init.RepetitionCounter = 0;
-  htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_PWM_Init(&htim1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
-  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim1, &sMasterConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = SERVO_LOCKED_PULSE; // Default pulse
-  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
-  sConfigOC.OCNPolarity = TIM_OCNPOLARITY_HIGH;
-  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  sConfigOC.OCIdleState = TIM_OCIDLESTATE_RESET;
-  sConfigOC.OCNIdleState = TIM_OCNIDLESTATE_RESET;
-  if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sBreakDeadTimeConfig.OffStateRunMode = TIM_OSSR_DISABLE;
-  sBreakDeadTimeConfig.OffStateIDLEMode = TIM_OSSI_DISABLE;
-  sBreakDeadTimeConfig.LockLevel = TIM_LOCKLEVEL_OFF;
-  sBreakDeadTimeConfig.DeadTime = 0;
-  sBreakDeadTimeConfig.BreakState = TIM_BREAK_DISABLE;
-  sBreakDeadTimeConfig.BreakPolarity = TIM_BREAKPOLARITY_HIGH;
-  sBreakDeadTimeConfig.AutomaticOutput = TIM_AUTOMATICOUTPUT_DISABLE;
-  if (HAL_TIMEx_ConfigBreakDeadTime(&htim1, &sBreakDeadTimeConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  
-  // Important for Timer 1: Configure GPIO PA8
-  __HAL_RCC_GPIOA_CLK_ENABLE();
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
-  GPIO_InitStruct.Pin = GPIO_PIN_8;
-  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  GPIO_InitStruct.Alternate = GPIO_AF2_TIM1; // Alternate Function 2 for TIM1 on STM32F0
-  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+    __HAL_RCC_TIM1_CLK_ENABLE();
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+
+    htim1.Instance               = TIM1;
+    htim1.Init.Prescaler         = 480U - 1U;  /* 48 MHz / 480 = 100 kHz */
+    htim1.Init.CounterMode       = TIM_COUNTERMODE_UP;
+    htim1.Init.Period            = 2000U - 1U; /* 100 kHz / 2000 = 50 Hz (20 ms) */
+    htim1.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
+    htim1.Init.RepetitionCounter = 0U;
+    htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    if (HAL_TIM_PWM_Init(&htim1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+    sMasterConfig.MasterSlaveMode     = TIM_MASTERSLAVEMODE_DISABLE;
+    if (HAL_TIMEx_MasterConfigSynchronization(&htim1, &sMasterConfig) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    sConfigOC.OCMode       = TIM_OCMODE_PWM1;
+    sConfigOC.Pulse        = SERVO_LOCKED_PULSE;
+    sConfigOC.OCPolarity   = TIM_OCPOLARITY_HIGH;
+    sConfigOC.OCNPolarity  = TIM_OCNPOLARITY_HIGH;
+    sConfigOC.OCFastMode   = TIM_OCFAST_DISABLE;
+    sConfigOC.OCIdleState  = TIM_OCIDLESTATE_RESET;
+    sConfigOC.OCNIdleState = TIM_OCNIDLESTATE_RESET;
+    if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    sBreakDeadTimeConfig.OffStateRunMode  = TIM_OSSR_DISABLE;
+    sBreakDeadTimeConfig.OffStateIDLEMode = TIM_OSSI_DISABLE;
+    sBreakDeadTimeConfig.LockLevel        = TIM_LOCKLEVEL_OFF;
+    sBreakDeadTimeConfig.DeadTime         = 0U;
+    sBreakDeadTimeConfig.BreakState       = TIM_BREAK_DISABLE;
+    sBreakDeadTimeConfig.BreakPolarity    = TIM_BREAKPOLARITY_HIGH;
+    sBreakDeadTimeConfig.AutomaticOutput  = TIM_AUTOMATICOUTPUT_DISABLE;
+    if (HAL_TIMEx_ConfigBreakDeadTime(&htim1, &sBreakDeadTimeConfig) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    /* PA8 -> TIM1_CH1 (AF2) */
+    GPIO_InitStruct.Pin       = GPIO_PIN_8;
+    GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull      = GPIO_NOPULL;
+    GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_LOW;
+    GPIO_InitStruct.Alternate = GPIO_AF2_TIM1;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 }
 
-/**
-  * @brief GPIO Initialization Function
-  * @param None
-  * @retval None
-  */
 static void MX_GPIO_Init(void)
 {
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
 
-  /* GPIO Ports Clock Enable */
-  __HAL_RCC_GPIOC_CLK_ENABLE();
-  __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    __HAL_RCC_GPIOA_CLK_ENABLE();
 
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
 
-  /*Configure GPIO pin : PC13 (Blue User Button) */
-  GPIO_InitStruct.Pin = GPIO_PIN_13;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+    /* PC13: Blue User Button */
+    GPIO_InitStruct.Pin  = GPIO_PIN_13;
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : PA5 (LED2 on Nucleo) */
-  GPIO_InitStruct.Pin = GPIO_PIN_5;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+    /* PA5: LED2 on Nucleo-F030R8 */
+    GPIO_InitStruct.Pin   = GPIO_PIN_5;
+    GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull  = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 }
 
-/* USER CODE BEGIN 4 */
-void Error_Handler(void)
+static void Error_Handler(void)
 {
-  __disable_irq();
-  while (1)
-  {
-  }
+    __disable_irq();
+    for (;;);
 }
-
-void SysTick_Handler(void)
-{
-  HAL_IncTick();
-}
-/* USER CODE END 4 */

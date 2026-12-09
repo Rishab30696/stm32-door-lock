@@ -1,43 +1,24 @@
-# STM32 Nucleo-F030R8 Door Lock System
+# STM32 Nucleo-F030R8 FreeRTOS Door Lock System
 
-This repository contains the `main.c` code for a basic door lock system using an STM32 Nucleo-F030R8 board and an SG90 servo motor.
-
-## Hardware Requirements
-- **STM32 Nucleo-F030R8** Development Board
-- **SG90 Servo Motor**
-- Jumper wires
+FreeRTOS-based Door Lock controller for the **STM32 Nucleo-F030R8** using an SG90 servo motor (`TIM1_CH1` on `PA8`), onboard Blue User Button (`PC13`), and status LED (`PA5`).
 
 ## Pin Connections
 
 | SG90 Wire | STM32 Nucleo Pin | Function |
 | :--- | :--- | :--- |
 | Brown / Black | GND | Ground |
-| Red | 5V | Power Supply (Use external 5V for permanent installation) |
-| Orange / Yellow | PA8 (D7 on Arduino header) | PWM Control Signal |
+| Red | 5V | Power Supply |
+| Orange / Yellow | `PA8` (`D7`) | `TIM1_CH1` 50 Hz PWM |
 
-## How it Works
-The code uses STM32 HAL. 
-1. It initializes **Timer 1 (TIM1_CH1)** on pin `PA8` to output a 50Hz PWM signal required by the SG90.
-2. It monitors the onboard **Blue User Button (`PC13`)**.
-3. When the button is pressed, it toggles the `isLocked` state.
-4. If locked, the servo moves to the 0-degree position (~1ms pulse) and the onboard LED (`PA5`) turns on.
-5. If unlocked, the servo moves to the 180-degree position (~2ms pulse) and the LED turns off.
+## FreeRTOS Architecture (Heap-Free Static Allocation)
 
-## Setup Instructions (STM32CubeIDE)
+- **`Button_Task` (Priority 2):** Polls `PC13` every 10 ms, debounces (50 ms via `vTaskDelay`), and sends `DOOR_CMD_TOGGLE` to `DoorLock_Queue`.
+- **`DoorLock_Task` (Priority 1):** Blocks on `DoorLock_Queue`, toggles lock state, updates `TIM1_CH1` PWM (`100` = 1 ms / 0° Locked, `200` = 2 ms / 180° Unlocked), and drives `PA5` (`LED2` ON = Locked, OFF = Unlocked).
+- **HAL Timebase:** Uses `TIM14` (`src/stm32f0xx_hal_timebase_tim.c`) so `SysTick` is dedicated to FreeRTOS.
 
-1. Open **STM32CubeIDE** and create a new STM32 Project.
-2. Select the **STM32F030R8Tx** MCU (or the Nucleo-F030R8 board).
-3. In the Device Configuration Tool (.ioc file), you don't need to manually configure the pins since the provided `main.c` contains the initialization code. However, if you prefer using the GUI:
-   - Set `PA8` to `TIM1_CH1`.
-   - Set `PC13` to `GPIO_Input`.
-   - Set `PA5` to `GPIO_Output`.
-   - Under Timers -> TIM1, set Clock Source to Internal Clock, Channel 1 to PWM Generation CH1.
-   - Set Prescaler to `480-1` and Counter Period to `2000-1`.
-4. Generate the code.
-5. Replace the contents of `Core/Src/main.c` with the `main.c` provided in this directory.
-6. Build the project (Hammer icon).
-7. Connect your Nucleo board via USB and click **Debug** or **Run** to flash the code to the board.
+## Build & Flash
 
-## Troubleshooting
-- If the servo twitches but doesn't move, make sure your power supply can provide enough current. The Nucleo's 5V pin might struggle if the servo draws too much peak current.
-- If the button requires multiple presses, the simple `HAL_Delay(50)` debounce logic might need tuning based on your specific button wear.
+```powershell
+.\build.ps1
+Copy-Item .\build\door_lock.bin E:\door_lock.bin -Force
+```
