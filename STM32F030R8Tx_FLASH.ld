@@ -41,7 +41,7 @@ _Min_Stack_Size = 0x400; /* required amount of stack */
 /* Specify the memory areas */
 MEMORY
 {
-FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 64K
+FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 60K   /* Top 4KB (0x0800F000..0x0800FFFF) reserved for NVM */
 RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 8K
 }
 

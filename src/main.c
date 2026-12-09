@@ -1,5 +1,7 @@
 #include <stdbool.h>
+#include <string.h>
 #include "main.h"
+#include "stm32_flash.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
@@ -40,6 +42,12 @@ static StackType_t   IdleTask_Stack[configMINIMAL_STACK_SIZE];
 static StaticQueue_t DoorLock_QueueStruct;
 static uint8_t       DoorLock_QueueStorage[DOORLOCK_QUEUE_LEN * sizeof(DoorLock_CmdType)];
 static QueueHandle_t DoorLock_Queue = NULL;
+
+/* Debugger Watch Variables for STM32 Flash Driver Self-Test */
+volatile bool    FlashTest_EraseOk      = false;
+volatile bool    FlashTest_WriteOk      = false;
+volatile bool    FlashTest_ReadVerifyOk = false;
+volatile uint8_t FlashTest_ReadBack[16];
 
 /*----------------------------------------------------------------------------
  * Prototypes
@@ -104,11 +112,35 @@ static void Button_Task(void *argument)
     }
 }
 
+static void Stm32Flash_RunDebugTest(void)
+{
+    static const uint8_t testPattern[16] =
+    {
+        0xA5U, 0x5AU, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U,
+        0x77U, 0x88U, 0x99U, 0xAAU, 0xBBU, 0xCCU, 0xDDU, 0xEEU
+    };
+    uint8_t rxBuf[16] = {0};
+
+    FlashTest_EraseOk = Stm32Flash_ErasePage(STM32_FLASH_TEST_PAGE_ADDR);
+    if (FlashTest_EraseOk)
+    {
+        FlashTest_WriteOk = Stm32Flash_Write(STM32_FLASH_TEST_PAGE_ADDR, testPattern, sizeof(testPattern));
+        if (FlashTest_WriteOk && Stm32Flash_Read(STM32_FLASH_TEST_PAGE_ADDR, rxBuf, sizeof(rxBuf)))
+        {
+            memcpy((void *)FlashTest_ReadBack, rxBuf, sizeof(rxBuf));
+            FlashTest_ReadVerifyOk = Stm32Flash_Verify(STM32_FLASH_TEST_PAGE_ADDR, testPattern, sizeof(testPattern));
+        }
+    }
+}
+
 static void DoorLock_Task(void *argument)
 {
     (void)argument;
     bool isLocked = true;
     DoorLock_CmdType cmd;
+
+    /* Run Flash driver self-test on reserved Page 60 (0x0800F000) */
+    Stm32Flash_RunDebugTest();
 
     /* Set initial locked position */
     DoorLock_ApplyState(isLocked);

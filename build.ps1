@@ -30,6 +30,7 @@ $cflags = @("-mcpu=cortex-m0", "-mthumb", "-Og", "-g3", "-Wall", "-ffunction-sec
 
 $srcs = @(
     "$proj\Src\main.c"
+    "$proj\Src\stm32_flash.c"
     "$proj\Src\stm32f0xx_it.c"
     "$proj\Src\stm32f0xx_hal_timebase_tim.c"
     "$proj\Src\system_stm32f0xx.c"
